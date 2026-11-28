@@ -12,7 +12,7 @@ import {
   type GatewayJsonObject,
   type ProductiveGatewayOptions,
 } from '../src/gateway.js';
-import { GATEWAY_TOOLS } from '../src/gateway-tools.js';
+import { GATEWAY_TOOLS, NOT_OWN_ENTRY } from '../src/gateway-tools.js';
 import { admitsKey } from '../src/key-admission.js';
 import { findResource } from '../src/productive/registry.js';
 import {
@@ -91,6 +91,9 @@ const SAMPLE_INPUT: Record<string, GatewayJsonObject> = {
   update_task: { taskId: '9001', title: 'Nyt navn', dueDate: '2026-12-24' },
   add_comment: { taskId: '9001', body: 'Klar' },
   track_time: { personId: '11', date: '2026-11-19', hours: 1.5, taskId: '9001', note: 'Montage' },
+  update_time_entry: { entryId: '73', minutes: 90 },
+  delete_time_entry: { entryId: '73' },
+  delete_task: { taskId: '9003' },
 };
 
 function templateMatches(template: string, path: string): boolean {
@@ -117,7 +120,7 @@ describe('tool catalog', () => {
     expect(Object.keys(SAMPLE_INPUT).sort()).toEqual(productiveToolCatalog.map(entry => entry.name).sort());
   });
 
-  it('has exactly the narrow tools: reads on by default, four writes off by default, nothing broad', () => {
+  it('has exactly the narrow tools: reads on by default, five writes and two deletes off by default, nothing broad', () => {
     const names = productiveToolCatalog.map(entry => entry.name);
     expect(names.every(name => !name.startsWith('productive_'))).toBe(true);
     expect(productiveToolCatalog.filter(entry => entry.riskLevel === 'write').map(entry => entry.name).sort()).toEqual([
@@ -125,22 +128,27 @@ describe('tool catalog', () => {
       'create_task',
       'track_time',
       'update_task',
+      'update_time_entry',
+    ]);
+    expect(productiveToolCatalog.filter(entry => entry.riskLevel === 'destructive').map(entry => entry.name)).toEqual([
+      'delete_time_entry',
+      'delete_task',
     ]);
     for (const entry of productiveToolCatalog) {
-      expect(entry.riskLevel).not.toBe('destructive');
       expect(entry.enabledByDefault).toBe(entry.riskLevel === 'read');
       expect(entry.broad).toBe(false);
       expect(entry.inputSchema.type).toBe('object');
       expect(entry.inputSchema.additionalProperties).toBe(false);
       for (const operation of entry.upstream) {
-        expect(['GET', 'POST', 'PATCH']).toContain(operation.method);
+        expect(['GET', 'POST', 'PATCH', 'DELETE']).toContain(operation.method);
         if (entry.riskLevel === 'read') expect(operation.method).toBe('GET');
+        if (operation.method === 'DELETE') expect(entry.riskLevel).toBe('destructive');
       }
     }
     for (const forbidden of ['list', 'get', 'create', 'update', 'delete', 'run_action', 'commit_operation', 'connect']) {
       expect(names).not.toContain(forbidden);
     }
-    expect(names.some(name => name.includes('delete'))).toBe(false);
+    expect(names.filter(name => name.includes('delete'))).toEqual(['delete_time_entry', 'delete_task']);
   });
 
   it('writes only standard-tier resources, and reads admin resources only as fixed projections', () => {
@@ -547,5 +555,133 @@ describe('errors', () => {
     });
     expect(result.content[0]?.text).toMatch(/^Task 9001 has no service attached/);
     expect(fake.requests.some(request => request.method === 'POST')).toBe(false);
+  });
+});
+
+describe('deletes and time changes', () => {
+  type Req = Parameters<typeof defaultAnswer>[0];
+  const entry = (attributes: Record<string, unknown>, personId: string | null = '11') => ({
+    data: {
+      id: '73',
+      type: 'time_entries',
+      attributes,
+      relationships: personId ? { person: { data: { id: personId, type: 'people' } } } : {},
+    },
+  });
+  const OPEN = { date: '2026-11-18', time: 60, status: 2, invoiced: false, invoicing_status: 1 };
+  const withEntry = (body: unknown) => (request: Req) =>
+    request.method === 'GET' && request.path === '/time_entries/73' ? body : defaultAnswer(request);
+
+  it('delete an open time entry, read it back, and say deleted only when it is gone', async () => {
+    const fake = fakeProductive();
+    const result = await gateway(fake, { policy: { enableWrites: true } }).callTool('delete_time_entry', { entryId: '73' });
+    expect(result.isError, result.content[0]?.text).toBeUndefined();
+    expect(result.structuredContent).toEqual({ deleted: true, timeEntryId: '73' });
+    expect(fake.requests.map(r => `${r.method} ${r.path}`)).toEqual(['GET /time_entries/73', 'DELETE /time_entries/73', 'GET /time_entries/73']);
+  });
+
+  it('say unknown when the time entry is still there after the delete', async () => {
+    // Productive answers the delete, but the entry is still there when it is read back.
+    const fake = fakeProductive(request =>
+      request.method === 'DELETE' ? jsonApi({ data: null }) : withEntry(entry(OPEN))(request),
+    );
+    const result = await gateway(fake, { policy: { enableWrites: true } }).callTool('delete_time_entry', { entryId: '73' });
+    expect((result.structuredContent as { deleted: unknown }).deleted).toBe('unknown');
+  });
+
+  it('refuse a time entry that is approved, submitted, rejected or invoiced, or a field left out, and send nothing', async () => {
+    for (const attributes of [
+      { ...OPEN, status: 1 },
+      { ...OPEN, status: 3 },
+      { ...OPEN, status: 4 },
+      { ...OPEN, status: 5 },
+      { ...OPEN, invoiced: true },
+      { ...OPEN, invoicing_status: 2 },
+      { ...OPEN, invoicing_status: 3 },
+      { date: '2026-11-18', time: 60, invoiced: false, invoicing_status: 1 },
+      { date: '2026-11-18', time: 60, status: 2, invoicing_status: 1 },
+      { date: '2026-11-18', time: 60, status: 2, invoiced: false },
+    ]) {
+      for (const tool of ['delete_time_entry', 'update_time_entry']) {
+        const fake = fakeProductive(withEntry(entry(attributes)));
+        const input: GatewayJsonObject = tool === 'delete_time_entry' ? { entryId: '73' } : { entryId: '73', minutes: 30 };
+        const result = await gateway(fake, { policy: { enableWrites: true } }).callTool(tool, input);
+        expect(result.isError, `${tool} ${JSON.stringify(attributes)}`).toBe(true);
+        expect(fake.requests.some(r => r.method === 'DELETE' || r.method === 'PATCH')).toBe(false);
+      }
+    }
+    const noPerson = fakeProductive(withEntry(entry(OPEN, null)));
+    expect((await gateway(noPerson, { policy: { enableWrites: true } }).callTool('delete_time_entry', { entryId: '73' })).isError).toBe(true);
+    expect(noPerson.requests.some(r => r.method === 'DELETE')).toBe(false);
+  });
+
+  it("acting as a person, change or delete only that person's own time", async () => {
+    const actAs = { actAs: { email: 'bo@example.test' } };
+    const own = fakeProductive();
+    expect((await gateway(own, { policy: { enableWrites: true } }).callTool('delete_time_entry', { entryId: '73' }, actAs)).isError).toBeUndefined();
+    for (const tool of ['delete_time_entry', 'update_time_entry']) {
+      const other = fakeProductive(withEntry(entry(OPEN, '12')));
+      const input: GatewayJsonObject = tool === 'delete_time_entry' ? { entryId: '73' } : { entryId: '73', minutes: 30 };
+      const result = await gateway(other, { policy: { enableWrites: true } }).callTool(tool, input, actAs);
+      expect(result.content[0]?.text, tool).toBe(NOT_OWN_ENTRY);
+      expect(other.requests.some(r => r.method === 'DELETE' || r.method === 'PATCH')).toBe(false);
+    }
+  });
+
+  it('change only the fields given on an open time entry', async () => {
+    const fake = fakeProductive();
+    const result = await gateway(fake, { policy: { enableWrites: true } }).callTool('update_time_entry', { entryId: '73', minutes: 45, note: 'Rettet' });
+    expect(result.isError, result.content[0]?.text).toBeUndefined();
+    const sent = fake.requests.find(r => r.method === 'PATCH');
+    expect((sent?.body as { data: { attributes: unknown } }).data.attributes).toEqual({ time: 45, note: 'Rettet' });
+  });
+
+  it('delete a task with no time, subtasks, comments, to-dos or attachments, after reading each list', async () => {
+    const fake = fakeProductive();
+    const result = await gateway(fake, { policy: { enableWrites: true } }).callTool('delete_task', { taskId: '9003' });
+    expect(result.isError, result.content[0]?.text).toBeUndefined();
+    expect(result.structuredContent).toEqual({ deleted: true, taskId: '9003' });
+    expect(fake.requests.map(r => `${r.method} ${r.path}`)).toEqual([
+      'GET /tasks/9003',
+      'GET /time_entries',
+      'GET /tasks',
+      'GET /comments',
+      'GET /todos',
+      'GET /attachments',
+      'DELETE /tasks/9003',
+      'GET /tasks/9003',
+    ]);
+  });
+
+  it('refuse a task that is closed, has time, or has any of the lists, or leaves out a field, and send nothing', async () => {
+    const task = (attributes: Record<string, unknown>) => ({ data: { id: '9003', type: 'tasks', attributes } });
+    const OPEN_TASK = { title: 'Tom', closed: false, worked_time: 0, billable_time: 0 };
+    const nonEmpty = { data: [{ id: '1', type: 'x', attributes: {} }], included: [], meta: { total_count: 1 } };
+    const cases: Array<(request: Req) => unknown> = [
+      r => (r.method === 'GET' && r.path === '/tasks/9003' ? task({ ...OPEN_TASK, closed: true }) : defaultAnswer(r)),
+      r => (r.method === 'GET' && r.path === '/tasks/9003' ? task({ ...OPEN_TASK, worked_time: 30 }) : defaultAnswer(r)),
+      r => (r.method === 'GET' && r.path === '/tasks/9003' ? task({ ...OPEN_TASK, billable_time: 30 }) : defaultAnswer(r)),
+      r => (r.method === 'GET' && r.path === '/tasks/9003' ? task({ title: 'Tom', worked_time: 0, billable_time: 0 }) : defaultAnswer(r)),
+      r => (r.method === 'GET' && r.path === '/tasks/9003' ? task({ title: 'Tom', closed: false, billable_time: 0 }) : defaultAnswer(r)),
+      ...['/time_entries', '/tasks', '/comments', '/todos', '/attachments'].map(
+        list => (r: Req) => (r.method === 'GET' && r.path === list ? nonEmpty : defaultAnswer(r)),
+      ),
+      // A list that cannot be read refuses too.
+      r => (r.method === 'GET' && r.path === '/attachments' ? jsonApi({ errors: [{ status: '403' }] }, 403) : defaultAnswer(r)),
+    ];
+    for (const answer of cases) {
+      const fake = fakeProductive(answer);
+      const result = await gateway(fake, { policy: { enableWrites: true } }).callTool('delete_task', { taskId: '9003' });
+      expect(result.isError, String(answer)).toBe(true);
+      expect(fake.requests.some(r => r.method === 'DELETE')).toBe(false);
+    }
+  });
+
+  it('are off when writes are off, and nothing is sent', async () => {
+    const fake = fakeProductive();
+    for (const [tool, input] of [['delete_task', { taskId: '9003' }], ['delete_time_entry', { entryId: '73' }]] as const) {
+      expect((await gateway(fake).callTool(tool, input)).isError).toBe(true);
+    }
+    expect(fake.requests).toHaveLength(0);
   });
 });

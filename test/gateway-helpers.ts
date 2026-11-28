@@ -58,6 +58,29 @@ export function defaultAnswer(request: RecordedRequest, organizationId = ORG_A):
     type: 'deals',
     attributes: { name: 'Lager 2026', budget: true, budget_total: 1_240_000, budget_used: 300_000, currency: 'DKK', cost: 99, profit: 1 },
   };
+  // A task (9003) and a time entry (73) without history, for the delete tools: every list filtered on them is empty.
+  const emptyTask = {
+    id: '9003',
+    type: 'tasks',
+    attributes: { title: 'Tom opgave', closed: false, worked_time: 0, billable_time: 0 },
+    relationships: { project: { data: { id: '701', type: 'projects' } } },
+  };
+  const openEntry = {
+    id: '73',
+    type: 'time_entries',
+    attributes: { date: '2026-11-18', time: 60, billable_time: 0, note: 'Kladde', status: 2, invoiced: false, invoicing_status: 1 },
+    relationships: { person: { data: { id: '11', type: 'people' } } },
+  };
+  const aboutEmptyTask = [...request.query.values()].includes('9003');
+  if (method === 'GET' && aboutEmptyTask && ['/tasks', '/comments', '/time_entries', '/todos', '/attachments'].includes(path)) {
+    return { data: [], included: [], meta: { total_count: 0, current_page: 1, total_pages: 1, page_size: 1 } };
+  }
+  if (method === 'GET' && path === '/tasks/9003') return { data: emptyTask };
+  if (method === 'GET' && path === '/time_entries/73') return { data: openEntry, included: [person('11', 'Bo', 'Berg')] };
+  if (method === 'PATCH' && path === '/time_entries/73') {
+    return { data: { ...openEntry, attributes: { ...openEntry.attributes, ...(request.body as any)?.data?.attributes } } };
+  }
+  if (method === 'DELETE') return new Response(null, { status: 204 });
   if (method === 'GET') {
     switch (true) {
       case path === '/users':
@@ -126,6 +149,8 @@ export function fakeProductive(
   base = BASE,
 ) {
   const requests: RecordedRequest[] = [];
+  // Paths deleted so far: a later read of one answers 404, as Productive does for a deleted record.
+  const deleted = new Set<string>();
   const fetchImpl = vi.fn<typeof fetch>(async (url, init) => {
     const parsed = new URL(String(url));
     const headers: Record<string, string> = {};
@@ -140,7 +165,11 @@ export function fakeProductive(
       body: typeof init?.body === 'string' ? JSON.parse(init.body) : undefined,
     };
     requests.push(request);
+    if (request.method === 'GET' && deleted.has(request.path)) {
+      return jsonApi({ errors: [{ status: '404', title: 'Not found' }] }, 404);
+    }
     const result = await answer(request);
+    if (request.method === 'DELETE' && result instanceof Response && result.status === 204) deleted.add(request.path);
     return result instanceof Response ? result : jsonApi(result);
   });
   return { requests, fetchImpl };

@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.9.0 (2026-11-29)
+
+### Embedding (`./gateway`)
+
+- Two delete tools, `riskLevel: 'destructive'`, each reading first and
+  deleting only what has no history; a field or list left out refuses:
+  - `delete_time_entry`: a time entry with `status` 2 (unapproved) or 6
+    (draft), `invoiced` false and `invoicing_status` 1, all given.
+  - `delete_task`: an open task with no worked or billable time and no time
+    entry, subtask, comment, to-do or attachment (each list read, filtered
+    on the task, and empty).
+  - The record is read back after the delete: `deleted: true` only when it
+    is gone, else `deleted: "unknown"`.
+- New write tool `update_time_entry` (date, minutes, billable minutes, note),
+  with the same check as `delete_time_entry`.
+- Acting as a person (`actAs`), time entries are changed and deleted only
+  when they are that person's own.
+- The gateway's resource policy has deletes on with writes; it has no general
+  delete, and comments are never deleted (a task's history).
+
 ## 0.8.0 (2026-11-22)
 
 ### Embedding (`./gateway`)
