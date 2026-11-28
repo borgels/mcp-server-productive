@@ -368,6 +368,9 @@ The module exports:
 | `update_task` | write | `taskId`, `title?`, `description?`, `assigneeId?`, `dueDate?`, `workflowStatusId?` | `PATCH /tasks/{taskId}` |
 | `add_comment` | write | `taskId`, `body` | `POST /comments` |
 | `track_time` | write | `personId`, `date`, `minutes?` or `hours?`, `taskId?`, `serviceId?`, `note?`, `billableMinutes?` | `GET /tasks/{taskId}`, `POST /time_entries` |
+| `update_time_entry` | write | `entryId`, `date?`, `minutes?`, `billableMinutes?`, `note?` | `GET /time_entries/{entryId}`, `PATCH /time_entries/{entryId}` |
+| `delete_time_entry` | destructive | `entryId` | `GET /time_entries/{entryId}`, `DELETE /time_entries/{entryId}`, `GET` again |
+| `delete_task` | destructive | `taskId` | `GET /tasks/{taskId}`, `GET /time_entries`, `/tasks`, `/comments`, `/todos`, `/attachments` (filtered on the task), `DELETE /tasks/{taskId}`, `GET` again |
 
 Ids are strings of digits; dates are `YYYY-MM-DD`; a time read
 (`after`/`before`) spans at most one year. Every result is a fixed
@@ -379,11 +382,30 @@ rates). Time is in minutes; a budget's total and used amounts are in the
 currency's minor units. `track_time` needs `personId`: the gateway never
 guesses the person. Without `serviceId` the service is taken from the task.
 
-The gateway never deletes, never runs an action, never stages a change, and
-never writes a financial or administrative resource, whatever the policy: it
-has no tool that could, and the resource policy it hands the shared logic
-has financial, admin and delete writes off and allows only the resources
-above.
+The gateway never runs an action, never stages a change, and never writes a
+financial or administrative resource, whatever the policy: it has no tool
+that could, and the resource policy it hands the shared logic has financial
+and admin writes off and allows only the resources above. It deletes only
+through its two delete tools, with writes on, and each reads first and
+deletes only what has no history:
+
+- `delete_time_entry` and `update_time_entry` act only on a time entry whose
+  `status` is 2 (unapproved) or 6 (draft), with `invoiced` false and
+  `invoicing_status` 1 (not invoiced); all three must be given, and the
+  entry's person too. The status number (Productive's reference: 1 approved,
+  2 unapproved, 3 rejected, 4 auto approved, 5 submitted, 6 draft) is not
+  trusted alone: `approved_at` must be given as null and the `approver` and
+  `rejecter` relationships given and empty. When the host acts as a person (`actAs`), only that
+  person's own entries; anyone else's is refused.
+- `delete_task` deletes an open task (`closed` false) with `worked_time` and
+  `billable_time` 0 (both given), and no time entry, subtask, comment, to-do
+  or attachment: each list is read, filtered on the task, and must be read
+  and empty. Subtasks are asked for open (`status` 1) and closed (`status` 2)
+  each. Productive keeps a deleted task in `deleted_items`.
+- After a delete the record is read back: `deleted: true` only when it is
+  gone (404), otherwise `deleted: "unknown"` with a fixed note.
+
+Comments are never deleted: a comment on a task is part of its history.
 
 **Instance policy.** With `policy: { enableWrites, disabledTools, audit }`
 the host decides the instance's policy: writes run only with

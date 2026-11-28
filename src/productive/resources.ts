@@ -367,6 +367,32 @@ export async function deleteRecord(
   });
 }
 
+/**
+ * A delete sent at once, for the embeddable gateway only: its delete tools
+ * read the record first and refuse one with history, and the host logs the
+ * change before it calls. The policy still decides (deletesEnabled), and only
+ * a resource the registry says can be deleted is.
+ */
+export async function deleteRecordNow(
+  client: ProductiveClient,
+  input: { resource: string; id: string },
+  context: ExecutionContext = {},
+): Promise<WriteOutcome> {
+  const resource = requireResource(input.resource);
+  if (!resource.remove) throw new Error(`Resource "${resource.key}" cannot be deleted through the API.`);
+  gate(resource, 'delete', true, context);
+  return dispatch(client, {
+    operation: 'delete',
+    resource: resource.key,
+    tier: resource.tier,
+    method: 'DELETE',
+    path: `${resource.path}/${encodePathSegment(input.id)}`,
+    effect: `Delete ${resource.tag} ${input.id}.`,
+    twoStep: false,
+    context,
+  });
+}
+
 export interface ActionInput {
   resource: string;
   action: string;

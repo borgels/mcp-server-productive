@@ -2,10 +2,12 @@ import { z } from 'zod/v4';
 import { MAX_PAGE_SIZE, type FilterValue, type ProductiveClient, type ProductiveResponse } from './productive/client.js';
 import { flattenCollection, flattenSingle, type FlatCollection, type FlatRecord } from './productive/jsonapi.js';
 import { ActAsRefusedError } from './act-as.js';
+import { ProductiveHttpError } from './errors.js';
 import { personForChange } from './productive/act-as-person.js';
 import type { ProductivePolicy } from './productive/policy.js';
 import {
   createRecord,
+  deleteRecordNow,
   getRecord,
   listRecords,
   tokenOwner,
@@ -19,8 +21,11 @@ import {
  * each over a fixed Productive resource, built on the same list/get/create/
  * update/track-time logic as the MCP server (src/productive/resources.ts).
  *
- * Nothing here deletes, stages, runs an action, or writes a financial or
- * administrative resource. Every result is a fixed projection of the record:
+ * Nothing here stages, runs an action, or writes a financial or
+ * administrative resource. Two tools delete, each only what has no history
+ * after reading it first: a task with no time, subtasks, comments, to-dos or
+ * attachments, and a time entry that is neither approved, submitted nor
+ * invoiced. Every result is a fixed projection of the record:
  * people come back as name, title, mail and active flag; budgets, services,
  * time entries and reports leave out cost, profit, margin and revenue (they
  * are derived from salaries). Money that is kept (a budget's total and used)
@@ -31,14 +36,14 @@ export type GatewayRiskLevel = 'read' | 'write' | 'destructive';
 
 /** One Productive API request a tool may make: the method and the path template on the configured base URL. */
 export interface GatewayUpstreamOperation {
-  readonly method: 'GET' | 'POST' | 'PATCH';
+  readonly method: 'GET' | 'POST' | 'PATCH' | 'DELETE';
   readonly path: string;
 }
 
 /** What a gateway tool's handler gets besides its input. */
 export interface GatewayToolContext {
   client: ProductiveClient;
-  /** The resource policy the shared logic checks: writes per the host, never financial, admin or delete. */
+  /** The resource policy the shared logic checks: writes and the two deletes per the host, never financial or admin. */
   policy: ProductivePolicy;
   /** The tools the instance offers (names without prefix); search_capabilities lists only these. */
   offered: ReadonlySet<string>;
@@ -75,6 +80,7 @@ export class GatewayInputError extends Error {
 const get = (path: string): GatewayUpstreamOperation => ({ method: 'GET', path });
 const post = (path: string): GatewayUpstreamOperation => ({ method: 'POST', path });
 const patch = (path: string): GatewayUpstreamOperation => ({ method: 'PATCH', path });
+const del = (path: string): GatewayUpstreamOperation => ({ method: 'DELETE', path });
 /** A change made for the person in `actAs` first finds their Productive person (src/productive/act-as-person.ts). */
 const findPerson = get('/people');
 
@@ -365,6 +371,100 @@ export const PERSON_MISMATCH =
 
 /** list_my_time_entries got an entry of another person back (Productive ignored the filter): nothing is shown. */
 export const NOT_OWN_TIME = 'Refused: Productive returned time of another person; nothing is shown.';
+
+/** A change to time of another person while acting as a person: refused before anything is changed. */
+export const NOT_OWN_ENTRY =
+  'Refused: acting as a person, only that person\'s own time is changed or deleted. Nothing was changed.';
+
+/**
+ * Time entry approval statuses (Productive's `status`): only these two have had no approval step yet. Source:
+ * Productive's API reference for time entries (https://developer.productive.io/time_entries.html), attribute
+ * `status`: 1 Approved, 2 Unapproved, 3 Rejected, 4 Auto approved, 5 Submitted, 6 Draft. Not taken on trust alone:
+ * openTimeEntry also requires `approved_at` given as null and the `approver` and `rejecter` relationships given and
+ * empty, so a wrong reading of the number cannot delete approved time.
+ */
+const OPEN_TIME_STATUSES: ReadonlySet<number> = new Set([2, 6]); // 2 unapproved, 6 draft
+/** Productive's invoicing_status for time that is not on any invoice, not even a draft. */
+const NOT_INVOICED = 1;
+
+/**
+ * A time entry that may still be changed or deleted, read just before: approval status unapproved or draft (not
+ * approved, auto approved, submitted or rejected), invoiced false and invoicing status "not invoiced", all three
+ * given, and its person given. Acting as a person, it must be that person's. Anything else, or a field left out,
+ * refuses without changing anything.
+ */
+async function openTimeEntry(context: GatewayToolContext, entryId: string): Promise<FlatRecord> {
+  const acting = await personForChange(context.client);
+  const response = await getRecord(
+    context.client,
+    { resource: 'time_entries', id: entryId, include: ['person', 'approver', 'rejecter'], raw: true },
+    { policy: context.policy },
+  );
+  if (!isEnvelope(response)) throw new Error(UNREADABLE);
+  const record = flattenSingle(response);
+  if (!record) throw new GatewayInputError('No record with this id.');
+  // Approval, proved by more than the status number: approved_at given as null, approver and rejecter given as
+  // empty relationships ({ data: null }). Left out is not a no.
+  const raw = (response as { data?: { attributes?: Rec; relationships?: Record<string, { data?: unknown }> } }).data;
+  const attributes = raw?.attributes;
+  const relationships = raw?.relationships;
+  if (!attributes || !Object.hasOwn(attributes, 'approved_at') || !relationships) throw new Error(CANNOT_CHECK);
+  for (const name of ['approver', 'rejecter']) {
+    const rel = relationships[name];
+    if (!rel || typeof rel !== 'object' || !Object.hasOwn(rel, 'data')) throw new Error(CANNOT_CHECK);
+  }
+  if (attributes.approved_at !== null || relationships.approver?.data !== null || relationships.rejecter?.data !== null) {
+    throw new GatewayInputError(
+      'Refused: the time entry is approved, submitted or rejected, so it has history. Nothing was changed.',
+    );
+  }
+  const owner = relation(record, 'person')?.id;
+  if (typeof owner !== 'string') throw new Error(CANNOT_CHECK);
+  if (acting !== undefined && owner !== acting) throw new GatewayInputError(NOT_OWN_ENTRY);
+  const status = num(record.status);
+  if (status === null || typeof record.invoiced !== 'boolean' || num(record.invoicing_status) === null) {
+    throw new Error(CANNOT_CHECK);
+  }
+  if (!OPEN_TIME_STATUSES.has(status)) {
+    throw new GatewayInputError(
+      'Refused: the time entry is approved, submitted or rejected, so it has history. Nothing was changed.',
+    );
+  }
+  if (record.invoiced !== false || record.invoicing_status !== NOT_INVOICED) {
+    throw new GatewayInputError('Refused: the time entry is on an invoice, so it has history. Nothing was changed.');
+  }
+  return record;
+}
+
+/** A check that cannot be made, because Productive left out a field or a list: nothing is changed. */
+export const CANNOT_CHECK =
+  'Refused: Productive did not give what is needed to check that this has no history. Nothing was changed.';
+
+/** The record could not be read back after the delete, or is still there: our own fixed note. */
+export const DELETE_UNKNOWN =
+  'Productive answered the delete, but reading the record back did not show it gone. Look it up before trying again.';
+
+/**
+ * The answer to a delete says what happened: the record is read back, and only a 404 (it is gone) gives
+ * deleted true. A record still there, or a read that fails otherwise, gives deleted "unknown" with a fixed note.
+ */
+async function goneAfterDelete(context: GatewayToolContext, resource: string, recordId: string, key: string): Promise<Rec> {
+  try {
+    await one(context, resource, recordId, []);
+  } catch (error) {
+    if (error instanceof ProductiveHttpError && error.status === 404) return { deleted: true, [key]: recordId };
+    // one() says so only when Productive answered without the record.
+    if (error instanceof GatewayInputError && error.message === 'No record with this id.') return { deleted: true, [key]: recordId };
+    return { deleted: 'unknown', [key]: recordId, note: DELETE_UNKNOWN };
+  }
+  return { deleted: 'unknown', [key]: recordId, note: DELETE_UNKNOWN };
+}
+
+/** Whether a list read for a check is empty: it must be read, and say so with no rows and no total above 0. */
+async function noneOf(context: GatewayToolContext, resource: string, filters: Record<string, FilterValue>): Promise<boolean> {
+  const result = await list(context, resource, { filters, pageSize: 1 });
+  return result.records.length === 0 && (result.total ?? 0) === 0;
+}
 
 /** Productive's status filter values: 1 is active or open, 2 archived or closed; no filter when not asked. */
 const openOrClosed = (open: unknown): number | undefined => (open === true ? 1 : open === false ? 2 : undefined);
@@ -899,6 +999,107 @@ export const GATEWAY_TOOLS: readonly GatewayToolSpec[] = [
         { policy: context.policy },
       );
       return { created: true, timeEntry: timeEntry(written(outcome)) };
+    },
+  },
+  {
+    name: 'update_time_entry',
+    title: 'Change a Productive time entry',
+    description:
+      "Change a time entry's date, time, billable part or note. Reads it first and refuses one that is approved, auto approved, submitted, rejected or invoiced (also on a draft invoice). When the host acts as a person (actAs), only that person's own time. Fields not given keep their values.",
+    riskLevel: 'write',
+    summary: 'Productive time entry changed.',
+    upstream: [findPerson, get('/time_entries/{entryId}'), patch('/time_entries/{entryId}')],
+    resources: ['time_entries'],
+    input: z.strictObject({
+      entryId: id('time entry'),
+      date: isoDate('New day the time was worked').optional(),
+      minutes: z.number().int().min(1).max(1440).optional().describe('New time in minutes.'),
+      billableMinutes: z.number().int().min(0).max(1440).optional().describe('New billable part, in minutes.'),
+      note: z.string().max(5_000).optional().describe('New note on the entry.'),
+    }),
+    async handler(input, context) {
+      const attributes: Rec = {};
+      if (input.date !== undefined) attributes.date = input.date;
+      if (input.minutes !== undefined) attributes.time = input.minutes;
+      if (input.billableMinutes !== undefined) attributes.billable_time = input.billableMinutes;
+      if (input.note !== undefined) attributes.note = input.note;
+      if (Object.keys(attributes).length === 0) throw new GatewayInputError('Give at least one field to change.');
+      const entryId = String(input.entryId);
+      await openTimeEntry(context, entryId);
+      const outcome = await updateRecord(
+        context.client,
+        { resource: 'time_entries', id: entryId, attributes },
+        { policy: context.policy },
+      );
+      return { updated: true, timeEntry: timeEntry(written(outcome)) };
+    },
+  },
+  {
+    name: 'delete_time_entry',
+    title: 'Delete a Productive time entry',
+    description:
+      'Delete a time entry that has not been through approval or invoicing. This cannot be undone. Reads it first, reads it back afterwards (deleted is true only when it is gone, else "unknown"), and refuses one that is approved, auto approved, submitted, rejected or invoiced (also on a draft invoice), or when Productive leaves out a field the check needs. When the host acts as a person (actAs), only that person\'s own time.',
+    riskLevel: 'destructive',
+    summary: 'Productive time entry deleted.',
+    upstream: [findPerson, get('/time_entries/{entryId}'), del('/time_entries/{entryId}')],
+    resources: ['time_entries'],
+    input: z.strictObject({ entryId: id('time entry') }),
+    async handler(input, context) {
+      const entryId = String(input.entryId);
+      await openTimeEntry(context, entryId);
+      const outcome = await deleteRecordNow(context.client, { resource: 'time_entries', id: entryId }, { policy: context.policy });
+      if (outcome.status !== 'done') throw new Error('Productive did not confirm the change.');
+      return goneAfterDelete(context, 'time_entries', entryId, 'timeEntryId');
+    },
+  },
+  {
+    name: 'delete_task',
+    title: 'Delete a Productive task without history',
+    description:
+      "Delete a task that has no history: open, no time worked or logged on it, and no subtasks, comments, to-dos or attachments. Productive keeps a deleted task among its deleted items, where it can be restored. Reads the task and each of those lists first, and reads the task back afterwards (deleted is true only when it is gone, else unknown); and refuses when any is not empty or cannot be read, or when Productive leaves out a field the check needs.",
+    riskLevel: 'destructive',
+    summary: 'Productive task deleted.',
+    upstream: [
+      findPerson,
+      get('/tasks/{taskId}'),
+      get('/time_entries'),
+      get('/tasks'),
+      get('/comments'),
+      get('/todos'),
+      get('/attachments'),
+      del('/tasks/{taskId}'),
+    ],
+    resources: ['tasks', 'time_entries', 'comments', 'todos', 'attachments'],
+    input: z.strictObject({ taskId: id('task') }),
+    async handler(input, context) {
+      const taskId = String(input.taskId);
+      await personForChange(context.client);
+      const record = await one(context, 'tasks', taskId, []);
+      const closed = typeof record.closed === 'boolean' ? record.closed : undefined;
+      const worked = num(record.worked_time);
+      const billable = num(record.billable_time);
+      if (closed === undefined || worked === null || billable === null) throw new Error(CANNOT_CHECK);
+      if (closed) throw new GatewayInputError('Refused: the task is closed, so it has history. Nothing was changed.');
+      if (worked > 0 || billable > 0 || !(await noneOf(context, 'time_entries', { task_id: taskId }))) {
+        throw new GatewayInputError('Refused: time is logged on the task, so it has history. Nothing was changed.');
+      }
+      // Subtasks asked for open (status 1) and closed (status 2) each: it is not documented that a list without a status
+      // filter holds closed ones, and a closed subtask is history.
+      const checks: Array<[string, Record<string, FilterValue>, string]> = [
+        ['tasks', { parent_task_id: taskId, status: 1 }, 'subtasks'],
+        ['tasks', { parent_task_id: taskId, status: 2 }, 'closed subtasks'],
+        ['comments', { task_id: taskId }, 'comments'],
+        ['todos', { task_id: taskId }, 'to-dos'],
+        ['attachments', { task_id: taskId }, 'attachments'],
+      ];
+      for (const [resource, filters, what] of checks) {
+        if (!(await noneOf(context, resource, filters))) {
+          throw new GatewayInputError(`Refused: the task has ${what}, so it has history. Nothing was changed.`);
+        }
+      }
+      const outcome = await deleteRecordNow(context.client, { resource: 'tasks', id: taskId }, { policy: context.policy });
+      if (outcome.status !== 'done') throw new Error('Productive did not confirm the change.');
+      return goneAfterDelete(context, 'tasks', taskId, 'taskId');
     },
   },
 ];

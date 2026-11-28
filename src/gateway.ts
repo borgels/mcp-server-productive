@@ -49,9 +49,10 @@ import { redactDeep, SecretRedactor } from './redaction.js';
  * Instance policy (writes, disabled tools, audit) comes from the host when it
  * passes `policy`; without it the instance uses the default policy (no writes,
  * no disabled tools, no audit records). Whatever the policy, the gateway never
- * deletes, never stages a change for a later commit, never runs an action and
- * never writes a financial or administrative resource: it has no tool that
- * could.
+ * stages a change for a later commit, never runs an action and never writes a
+ * financial or administrative resource: it has no tool that could. It deletes
+ * only with delete_task and delete_time_entry, which read first and refuse
+ * anything with history (src/gateway-tools.ts).
  *
  * Acting as a person: a host that verified the person a call is made for
  * passes `actAs: { email }` in the call context. Every change (a write tool)
@@ -359,13 +360,14 @@ function buildProductiveGateway(options: ProductiveGatewayOptions, credentials: 
     // Nothing from PRODUCTIVE_*, and no process-wide secret registry.
     fromEnvironment: false,
   });
-  // What the shared resource logic checks. Financial, admin and delete are off whatever the host says, and only the
-  // gateway's own resources are allowed at all.
+  // What the shared resource logic checks. Financial and admin are off whatever the host says, and only the gateway's
+  // own resources are allowed at all. Deletes follow writes: the gateway has no general delete, only delete_task and
+  // delete_time_entry, which read the record first and refuse one with history.
   const resourcePolicy: ProductivePolicy = Object.freeze({
     writesEnabled: policy.enableWrites,
     financialsEnabled: false,
     adminEnabled: false,
-    deletesEnabled: false,
+    deletesEnabled: policy.enableWrites,
     allowedResources: [...GATEWAY_RESOURCES],
     deniedResources: [],
   });
