@@ -68,8 +68,8 @@ export function defaultAnswer(request: RecordedRequest, organizationId = ORG_A):
   const openEntry = {
     id: '73',
     type: 'time_entries',
-    attributes: { date: '2026-11-18', time: 60, billable_time: 0, note: 'Kladde', status: 2, invoiced: false, invoicing_status: 1 },
-    relationships: { person: { data: { id: '11', type: 'people' } } },
+    attributes: { date: '2026-11-18', time: 60, billable_time: 0, note: 'Kladde', status: 2, invoiced: false, invoicing_status: 1, approved_at: null },
+    relationships: { person: { data: { id: '11', type: 'people' } }, approver: { data: null }, rejecter: { data: null } },
   };
   const aboutEmptyTask = [...request.query.values()].includes('9003');
   if (method === 'GET' && aboutEmptyTask && ['/tasks', '/comments', '/time_entries', '/todos', '/attachments'].includes(path)) {

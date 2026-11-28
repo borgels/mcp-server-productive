@@ -1506,6 +1506,7 @@ export const FIXED_CORPUS: readonly string[] = [
   "client_id",
   "client_time",
   "closed",
+  "closed subtasks",
   "closed_after",
   "closed_at",
   "closed_before",

@@ -392,12 +392,16 @@ deletes only what has no history:
 - `delete_time_entry` and `update_time_entry` act only on a time entry whose
   `status` is 2 (unapproved) or 6 (draft), with `invoiced` false and
   `invoicing_status` 1 (not invoiced); all three must be given, and the
-  entry's person too. When the host acts as a person (`actAs`), only that
+  entry's person too. The status number (Productive's reference: 1 approved,
+  2 unapproved, 3 rejected, 4 auto approved, 5 submitted, 6 draft) is not
+  trusted alone: `approved_at` must be given as null and the `approver` and
+  `rejecter` relationships given and empty. When the host acts as a person (`actAs`), only that
   person's own entries; anyone else's is refused.
 - `delete_task` deletes an open task (`closed` false) with `worked_time` and
   `billable_time` 0 (both given), and no time entry, subtask, comment, to-do
   or attachment: each list is read, filtered on the task, and must be read
-  and empty. Productive keeps a deleted task in `deleted_items`.
+  and empty. Subtasks are asked for open (`status` 1) and closed (`status` 2)
+  each. Productive keeps a deleted task in `deleted_items`.
 - After a delete the record is read back: `deleted: true` only when it is
   gone (404), otherwise `deleted: "unknown"` with a fixed note.
 

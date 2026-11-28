@@ -560,15 +560,16 @@ describe('errors', () => {
 
 describe('deletes and time changes', () => {
   type Req = Parameters<typeof defaultAnswer>[0];
-  const entry = (attributes: Record<string, unknown>, personId: string | null = '11') => ({
+  const APPROVAL = { approver: { data: null }, rejecter: { data: null } };
+  const entry = (attributes: Record<string, unknown>, personId: string | null = '11', approval: Record<string, unknown> = APPROVAL) => ({
     data: {
       id: '73',
       type: 'time_entries',
       attributes,
-      relationships: personId ? { person: { data: { id: personId, type: 'people' } } } : {},
+      relationships: { ...(personId ? { person: { data: { id: personId, type: 'people' } } } : {}), ...approval },
     },
   });
-  const OPEN = { date: '2026-11-18', time: 60, status: 2, invoiced: false, invoicing_status: 1 };
+  const OPEN = { date: '2026-11-18', time: 60, status: 2, invoiced: false, invoicing_status: 1, approved_at: null };
   const withEntry = (body: unknown) => (request: Req) =>
     request.method === 'GET' && request.path === '/time_entries/73' ? body : defaultAnswer(request);
 
@@ -610,6 +611,25 @@ describe('deletes and time changes', () => {
         expect(fake.requests.some(r => r.method === 'DELETE' || r.method === 'PATCH')).toBe(false);
       }
     }
+    // The status number is not trusted alone: approved_at, approver and rejecter must be given and empty.
+    const approval: Array<[Record<string, unknown>, Record<string, unknown>]> = [
+      [{ ...OPEN, approved_at: '2026-11-19T10:00:00Z' }, APPROVAL],
+      [{ date: '2026-11-18', time: 60, status: 2, invoiced: false, invoicing_status: 1 }, APPROVAL],
+      [OPEN, { ...APPROVAL, approver: { data: { id: '12', type: 'people' } } }],
+      [OPEN, { ...APPROVAL, rejecter: { data: { id: '12', type: 'people' } } }],
+      [OPEN, { rejecter: { data: null } }],
+      [OPEN, { approver: { data: null } }],
+      [OPEN, { approver: { meta: { included: false } }, rejecter: { data: null } }],
+    ];
+    for (const [attributes, rels] of approval) {
+      for (const tool of ['delete_time_entry', 'update_time_entry']) {
+        const fake = fakeProductive(withEntry(entry(attributes, '11', rels)));
+        const input: GatewayJsonObject = tool === 'delete_time_entry' ? { entryId: '73' } : { entryId: '73', minutes: 30 };
+        const result = await gateway(fake, { policy: { enableWrites: true } }).callTool(tool, input);
+        expect(result.isError, `${tool} ${JSON.stringify([attributes, rels])}`).toBe(true);
+        expect(fake.requests.some(r => r.method === 'DELETE' || r.method === 'PATCH')).toBe(false);
+      }
+    }
     const noPerson = fakeProductive(withEntry(entry(OPEN, null)));
     expect((await gateway(noPerson, { policy: { enableWrites: true } }).callTool('delete_time_entry', { entryId: '73' })).isError).toBe(true);
     expect(noPerson.requests.some(r => r.method === 'DELETE')).toBe(false);
@@ -645,6 +665,7 @@ describe('deletes and time changes', () => {
       'GET /tasks/9003',
       'GET /time_entries',
       'GET /tasks',
+      'GET /tasks',
       'GET /comments',
       'GET /todos',
       'GET /attachments',
@@ -663,6 +684,9 @@ describe('deletes and time changes', () => {
       r => (r.method === 'GET' && r.path === '/tasks/9003' ? task({ ...OPEN_TASK, billable_time: 30 }) : defaultAnswer(r)),
       r => (r.method === 'GET' && r.path === '/tasks/9003' ? task({ title: 'Tom', worked_time: 0, billable_time: 0 }) : defaultAnswer(r)),
       r => (r.method === 'GET' && r.path === '/tasks/9003' ? task({ title: 'Tom', closed: false, billable_time: 0 }) : defaultAnswer(r)),
+      // Only a closed subtask: the list of closed subtasks is asked for on its own.
+      r => (r.method === 'GET' && r.path === '/tasks' && r.query.get('filter[status]') === '2' ? nonEmpty : defaultAnswer(r)),
+      r => (r.method === 'GET' && r.path === '/tasks' && r.query.get('filter[status]') === '1' ? nonEmpty : defaultAnswer(r)),
       ...['/time_entries', '/tasks', '/comments', '/todos', '/attachments'].map(
         list => (r: Req) => (r.method === 'GET' && r.path === list ? nonEmpty : defaultAnswer(r)),
       ),

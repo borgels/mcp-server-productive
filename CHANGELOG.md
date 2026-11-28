@@ -7,10 +7,12 @@
 - Two delete tools, `riskLevel: 'destructive'`, each reading first and
   deleting only what has no history; a field or list left out refuses:
   - `delete_time_entry`: a time entry with `status` 2 (unapproved) or 6
-    (draft), `invoiced` false and `invoicing_status` 1, all given.
+    (draft), `invoiced` false and `invoicing_status` 1, all given, and
+    `approved_at` given as null with the `approver` and `rejecter`
+    relationships given and empty.
   - `delete_task`: an open task with no worked or billable time and no time
     entry, subtask, comment, to-do or attachment (each list read, filtered
-    on the task, and empty).
+    on the task, and empty; subtasks asked for open and closed each).
   - The record is read back after the delete: `deleted: true` only when it
     is gone, else `deleted: "unknown"`.
 - New write tool `update_time_entry` (date, minutes, billable minutes, note),

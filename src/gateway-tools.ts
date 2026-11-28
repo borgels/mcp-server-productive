@@ -376,7 +376,13 @@ export const NOT_OWN_TIME = 'Refused: Productive returned time of another person
 export const NOT_OWN_ENTRY =
   'Refused: acting as a person, only that person\'s own time is changed or deleted. Nothing was changed.';
 
-/** Time entry approval statuses (Productive's `status`): only these two have had no approval step yet. */
+/**
+ * Time entry approval statuses (Productive's `status`): only these two have had no approval step yet. Source:
+ * Productive's API reference for time entries (https://developer.productive.io/time_entries.html), attribute
+ * `status`: 1 Approved, 2 Unapproved, 3 Rejected, 4 Auto approved, 5 Submitted, 6 Draft. Not taken on trust alone:
+ * openTimeEntry also requires `approved_at` given as null and the `approver` and `rejecter` relationships given and
+ * empty, so a wrong reading of the number cannot delete approved time.
+ */
 const OPEN_TIME_STATUSES: ReadonlySet<number> = new Set([2, 6]); // 2 unapproved, 6 draft
 /** Productive's invoicing_status for time that is not on any invoice, not even a draft. */
 const NOT_INVOICED = 1;
@@ -389,7 +395,29 @@ const NOT_INVOICED = 1;
  */
 async function openTimeEntry(context: GatewayToolContext, entryId: string): Promise<FlatRecord> {
   const acting = await personForChange(context.client);
-  const record = await one(context, 'time_entries', entryId, ['person', 'service', 'task']);
+  const response = await getRecord(
+    context.client,
+    { resource: 'time_entries', id: entryId, include: ['person', 'approver', 'rejecter'], raw: true },
+    { policy: context.policy },
+  );
+  if (!isEnvelope(response)) throw new Error(UNREADABLE);
+  const record = flattenSingle(response);
+  if (!record) throw new GatewayInputError('No record with this id.');
+  // Approval, proved by more than the status number: approved_at given as null, approver and rejecter given as
+  // empty relationships ({ data: null }). Left out is not a no.
+  const raw = (response as { data?: { attributes?: Rec; relationships?: Record<string, { data?: unknown }> } }).data;
+  const attributes = raw?.attributes;
+  const relationships = raw?.relationships;
+  if (!attributes || !Object.hasOwn(attributes, 'approved_at') || !relationships) throw new Error(CANNOT_CHECK);
+  for (const name of ['approver', 'rejecter']) {
+    const rel = relationships[name];
+    if (!rel || typeof rel !== 'object' || !Object.hasOwn(rel, 'data')) throw new Error(CANNOT_CHECK);
+  }
+  if (attributes.approved_at !== null || relationships.approver?.data !== null || relationships.rejecter?.data !== null) {
+    throw new GatewayInputError(
+      'Refused: the time entry is approved, submitted or rejected, so it has history. Nothing was changed.',
+    );
+  }
   const owner = relation(record, 'person')?.id;
   if (typeof owner !== 'string') throw new Error(CANNOT_CHECK);
   if (acting !== undefined && owner !== acting) throw new GatewayInputError(NOT_OWN_ENTRY);
@@ -425,7 +453,8 @@ async function goneAfterDelete(context: GatewayToolContext, resource: string, re
     await one(context, resource, recordId, []);
   } catch (error) {
     if (error instanceof ProductiveHttpError && error.status === 404) return { deleted: true, [key]: recordId };
-    if (error instanceof GatewayInputError) return { deleted: true, [key]: recordId };
+    // one() says so only when Productive answered without the record.
+    if (error instanceof GatewayInputError && error.message === 'No record with this id.') return { deleted: true, [key]: recordId };
     return { deleted: 'unknown', [key]: recordId, note: DELETE_UNKNOWN };
   }
   return { deleted: 'unknown', [key]: recordId, note: DELETE_UNKNOWN };
@@ -1054,8 +1083,11 @@ export const GATEWAY_TOOLS: readonly GatewayToolSpec[] = [
       if (worked > 0 || billable > 0 || !(await noneOf(context, 'time_entries', { task_id: taskId }))) {
         throw new GatewayInputError('Refused: time is logged on the task, so it has history. Nothing was changed.');
       }
+      // Subtasks asked for open (status 1) and closed (status 2) each: it is not documented that a list without a status
+      // filter holds closed ones, and a closed subtask is history.
       const checks: Array<[string, Record<string, FilterValue>, string]> = [
-        ['tasks', { parent_task_id: taskId }, 'subtasks'],
+        ['tasks', { parent_task_id: taskId, status: 1 }, 'subtasks'],
+        ['tasks', { parent_task_id: taskId, status: 2 }, 'closed subtasks'],
         ['comments', { task_id: taskId }, 'comments'],
         ['todos', { task_id: taskId }, 'to-dos'],
         ['attachments', { task_id: taskId }, 'attachments'],
