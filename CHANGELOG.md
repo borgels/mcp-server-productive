@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.9.1 (2026-11-30)
+
+- No answers are stored anymore: the caller's address is looked up as a
+  Productive person afresh on every tool call, instead of being kept (with
+  failed lookups) for the life of the process. Within one tool call the
+  lookup is made at most once and passed along; nothing is kept between calls.
+- CI: every checkout runs with `persist-credentials: false`.
+
 ## 0.9.0 (2026-11-29)
 
 ### Embedding (`./gateway`)
