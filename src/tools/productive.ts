@@ -151,21 +151,20 @@ export function registerProductiveTools(
   };
 
   /**
-   * The caller is resolved once per request, lazily. The HTTP transport builds a
-   * fresh server per request, so this is per-request state despite the closure.
+   * The caller is resolved afresh on every tool call (each handler calls this
+   * once) and the result only lives as a local of that call: nothing Productive
+   * answers is kept on the server between calls.
    */
-  let identityPromise: Promise<CallerIdentity | undefined> | undefined;
   const context = async (): Promise<ExecutionContext> => {
-    identityPromise ??= (async () => {
-      try {
-        return await resolveIdentity(api(), options.onBehalfOf);
-      } catch {
-        // Not connected yet in per-user mode. The data tools report that
-        // themselves; identity is simply unknown until then.
-        return undefined;
-      }
-    })();
-    return { policy, identity: await identityPromise, user: options.onBehalfOf };
+    let identity: CallerIdentity | undefined;
+    try {
+      identity = await resolveIdentity(api(), options.onBehalfOf);
+    } catch {
+      // Not connected yet in per-user mode. The data tools report that
+      // themselves; identity is simply unknown until then.
+      identity = undefined;
+    }
+    return { policy, identity, user: options.onBehalfOf };
   };
 
   const readOnly = { readOnlyHint: true } as const;

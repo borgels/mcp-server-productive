@@ -143,3 +143,62 @@ describe('capability search', () => {
     expect(new Set(ids).size).toBe(ids.length);
   });
 });
+
+describe('caller identity on the same server', () => {
+  it('looks the caller up afresh on every tool call, and forgets a failed lookup', async () => {
+    // One long-lived server (as over stdio): the same address must be looked up
+    // again on each call, so a changed answer or a recovered error shows at once.
+    process.env.PRODUCTIVE_TRUST_FORWARDED_USER = 'true';
+    const peopleAnswers: Array<{ status: number; body: unknown }> = [
+      { status: 401, body: { errors: [{ code: 'invalid_auth_token' }] } },
+      {
+        status: 200,
+        body: {
+          data: [{ id: '900001', type: 'people', attributes: { first_name: 'Anna', last_name: 'Andersen' } }],
+          meta: {},
+        },
+      },
+      {
+        status: 200,
+        body: {
+          data: [{ id: '900002', type: 'people', attributes: { first_name: 'Bo', last_name: 'Berg' } }],
+          meta: {},
+        },
+      },
+    ];
+    let peopleCalls = 0;
+    const fetchImpl = vi.fn(async (input: string | URL | Request) => {
+      const url = new URL(String(input));
+      if (url.pathname.endsWith('/people')) {
+        const answer = peopleAnswers[peopleCalls] ?? { status: 200, body: { data: [], meta: {} } };
+        peopleCalls += 1;
+        return new Response(JSON.stringify(answer.body), {
+          status: answer.status,
+          headers: { 'content-type': 'application/vnd.api+json' },
+        });
+      }
+      return new Response(JSON.stringify({ data: [], meta: { total_count: 0 } }), {
+        status: 200,
+        headers: { 'content-type': 'application/vnd.api+json' },
+      });
+    }) as unknown as typeof fetch;
+    const server = createServer({
+      client: new ProductiveClient({ apiToken: 't', organizationId: '1', fetchImpl }),
+      onBehalfOf: 'anna@example.com',
+    });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: 'test', version: '0' });
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+
+    const caller = async () => {
+      const result = await client.callTool({ name: 'productive_check_connection', arguments: {} });
+      const text = (result.content as Array<{ text: string }>)[0]?.text ?? '';
+      return (JSON.parse(text) as { caller: Record<string, unknown> }).caller;
+    };
+
+    expect(await caller()).toMatchObject({ resolved: false });
+    expect(await caller()).toMatchObject({ personId: '900001', resolved: true });
+    expect(await caller()).toMatchObject({ personId: '900002', resolved: true });
+    expect(peopleCalls).toBe(3);
+  });
+});

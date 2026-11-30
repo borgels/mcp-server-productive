@@ -1,17 +1,13 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ProductiveClient } from '../src/productive/client.js';
 import {
   forwardedUser,
-  resetIdentityCache,
   resolveIdentity,
   trustForwardedUser,
 } from '../src/productive/identity.js';
 
 const originalEnv = { ...process.env };
 
-beforeEach(() => {
-  resetIdentityCache();
-});
 afterEach(() => {
   process.env = { ...originalEnv };
 });
@@ -92,11 +88,46 @@ describe('resolving a caller to a person', () => {
     expect(identity?.note).toMatch(/Could not look this caller up/);
   });
 
-  it('caches the lookup instead of spending a request per tool call', async () => {
-    const { client: api, fetchImpl } = client([person('900001', 'Ada', 'Lovelace')]);
-    await resolveIdentity(api, 'abo@example.com');
-    await resolveIdentity(api, 'abo@example.com');
-    expect(fetchImpl).toHaveBeenCalledTimes(1);
+  it('looks the caller up afresh on every call and keeps nothing', async () => {
+    // Nothing Productive answers is stored: the same address can point to a
+    // different person on the next call, and the result must follow.
+    const answers = [[person('900001', 'Anna', 'Andersen')], [person('900002', 'Bo', 'Berg')]];
+    const fetchImpl = vi.fn(
+      async () =>
+        new Response(JSON.stringify({ data: answers.shift() ?? [], meta: {} }), {
+          status: 200,
+          headers: { 'content-type': 'application/vnd.api+json' },
+        }),
+    ) as unknown as typeof fetch;
+    const api = new ProductiveClient({ apiToken: 't', organizationId: '1', fetchImpl });
+
+    const first = await resolveIdentity(api, 'anna@example.com');
+    const second = await resolveIdentity(api, 'anna@example.com');
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+    expect(first).toMatchObject({ personId: '900001', name: 'Anna Andersen', resolved: true });
+    expect(second).toMatchObject({ personId: '900002', name: 'Bo Berg', resolved: true });
+  });
+
+  it('does not remember a failed lookup', async () => {
+    let call = 0;
+    const fetchImpl = vi.fn(async () => {
+      call += 1;
+      return call === 1
+        ? new Response(JSON.stringify({ errors: [{ code: 'invalid_auth_token' }] }), {
+            status: 401,
+            headers: { 'content-type': 'application/vnd.api+json' },
+          })
+        : new Response(JSON.stringify({ data: [person('900001', 'Anna', 'Andersen')], meta: {} }), {
+            status: 200,
+            headers: { 'content-type': 'application/vnd.api+json' },
+          });
+    }) as unknown as typeof fetch;
+    const api = new ProductiveClient({ apiToken: 't', organizationId: '1', fetchImpl });
+
+    const first = await resolveIdentity(api, 'anna@example.com');
+    expect(first?.resolved).toBe(false);
+    const second = await resolveIdentity(api, 'anna@example.com');
+    expect(second).toMatchObject({ personId: '900001', resolved: true });
   });
 
   it('does nothing at all without an address', async () => {

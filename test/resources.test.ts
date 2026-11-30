@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ProductiveClient } from '../src/productive/client.js';
 import {
   checkConnection,
@@ -13,7 +13,6 @@ import {
   type WriteOutcome,
 } from '../src/productive/resources.js';
 import { loadPolicy } from '../src/productive/policy.js';
-import { resetIdentityCache } from '../src/productive/identity.js';
 import type { FlatCollection } from '../src/productive/jsonapi.js';
 import { createHash } from 'node:crypto';
 import { prepareOperation, type PreparedOperation } from '../src/productive/operations.js';
@@ -55,10 +54,6 @@ function openPolicy() {
   process.env.PRODUCTIVE_ENABLE_DELETES = 'true';
   return { policy: loadPolicy() };
 }
-
-beforeEach(() => {
-  resetIdentityCache();
-});
 
 afterEach(() => {
   process.env = { ...originalEnv };

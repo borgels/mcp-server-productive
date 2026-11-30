@@ -47,19 +47,15 @@ export function forwardedUser(headerValue: string | undefined): string | undefin
 /**
  * Resolve an address to a Productive person.
  *
- * Cached for the process lifetime: the mapping changes when somebody joins or
- * leaves, and a lookup on every tool call would spend a request from a rate
- * limit Productive does not document.
+ * Looked up fresh on every call and never kept: nothing Productive answers is
+ * stored by this server, not even for a moment between calls. A tool call
+ * resolves the caller at most once and passes the result down as a local.
  */
-const cache = new Map<string, CallerIdentity>();
-
 export async function resolveIdentity(
   client: ProductiveClient,
   email: string | undefined,
 ): Promise<CallerIdentity | undefined> {
   if (!email) return undefined;
-  const cached = cache.get(email);
-  if (cached) return cached;
 
   let identity: CallerIdentity;
   try {
@@ -83,7 +79,6 @@ export async function resolveIdentity(
     };
   }
 
-  cache.set(email, identity);
   return identity;
 }
 
@@ -111,9 +106,4 @@ function buildIdentity(email: string, matches: FlatRecord[]): CallerIdentity {
     .filter((part): part is string => typeof part === 'string' && part.length > 0)
     .join(' ');
   return { email, personId: person.id, name: name || undefined, resolved: true };
-}
-
-/** Clear the resolution cache (used by tests). */
-export function resetIdentityCache(): void {
-  cache.clear();
 }

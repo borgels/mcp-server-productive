@@ -21,7 +21,7 @@ export const LOOKUP_FAILED = 'The person could not be looked up in Productive; n
  * refusing the lookup (403: the token may not see people) is ActAsRefusedError('not_permitted'). Nothing is sent after
  * a refusal, and a change is never made for the token's owner instead.
  *
- * Read as the token's owner, never through the server's X-MCP-User resolution or its cache. The email goes to
+ * Read as the token's owner, never through the server's X-MCP-User resolution. The email goes to
  * Productive only as the filter; it is not kept, audited or returned.
  */
 export async function personForChange(client: ProductiveClient): Promise<string | undefined> {

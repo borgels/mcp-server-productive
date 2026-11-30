@@ -9,7 +9,6 @@ import { ProductiveClient } from '../src/productive/client.js';
 import { CredentialStore } from '../src/productive/store.js';
 import { connectInstructions, disconnect, statusFor, verifyAndStore } from '../src/productive/enroll.js';
 import { toolCapabilityIds } from '../src/productive/capabilities.js';
-import { resetIdentityCache } from '../src/productive/identity.js';
 
 const originalEnv = { ...process.env };
 let dir: string;
@@ -18,7 +17,6 @@ beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), 'productive-store-'));
   process.env.PRODUCTIVE_ENCRYPTION_KEY = 'a-test-key-long-enough';
   process.env.PRODUCTIVE_STORE_PATH = join(dir, 'store.json');
-  resetIdentityCache();
 });
 
 afterEach(() => {
