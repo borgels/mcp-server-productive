@@ -95,7 +95,7 @@ Add `PRODUCTIVE_ENABLE_WRITES=true` to allow project work. The other switches, p
 - With per-user sign-in each person acts with their own token; with a shared token every caller acts as its owner. Put access control in a gateway in front of the server.
 - Passwords, sessions, subscriptions and public share links are not reachable at all.
 - The token is sent only to the Productive API and redacted from errors, logs and results. Request bodies are not written to the audit log.
-- Text from Productive is treated as data, not as instructions, and personal data reaches the language model your client uses.
+- Text from Productive is written by people and passed on as it is; treat it as untrusted input. Personal data in it reaches the language model your client uses.
 
 The security model is in [docs/security.md](docs/security.md). Report vulnerabilities as described in [SECURITY.md](SECURITY.md).
 
