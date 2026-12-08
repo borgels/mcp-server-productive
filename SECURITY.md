@@ -23,8 +23,8 @@ exposed, rotate them with the upstream provider immediately.
 
 Every write is off by default, and the tiers are gated independently: ordinary
 project work, financial operations, and administrative operations each need
-their own switch, and deletes need a fourth. See the README for what each
-covers.
+their own switch, and deletes need a fourth. See [docs/configuration.md](docs/configuration.md#permissions)
+for what each covers.
 
 Authentication endpoints, password changes, Productive's own subscription
 billing, and the unauthenticated public share links are absent from the resource
