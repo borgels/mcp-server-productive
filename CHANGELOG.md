@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.10.0 (2026-12-14)
+
+### Embedding (`./gateway`)
+
+- Fixed answer forms (MCP `outputSchema`) for `time_report` and
+  `list_budgets`, in `productiveGatewayTools` and `productiveToolCatalog`.
+  An answer is checked against its form before it leaves: one that fits is
+  returned as `structuredContent`, one that does not as text only, without
+  `structuredContent`, behind a note that the call succeeded.
+- `time_report` reads every page (at most 10 of 200 rows) and returns
+  `totals` (`count`, `workedMinutes`, `billableMinutes`) over the whole
+  report, `period: { from, to }` and `complete`. Rows are
+  `{ id, name, count, workedMinutes, billableMinutes }`, most time worked
+  first; other time figures of the report are no longer passed on.
+- `list_budgets` reads every budget that matches (at most 2,000), sorts by
+  `shareUsed` (the larger of money used of the total and time worked of the
+  time budgeted), marks `overBudget`, and returns `totals` (budgets over
+  budget, minutes budgeted and worked, and the money totals when every budget
+  has the same currency) and `complete`. `page` and `pageSize` page through
+  the sorted budgets.
+- A budget's money is named for its unit: `budgetTotalMinor` and
+  `budgetUsedMinor` (were `budgetTotal` and `budgetUsed`), also in
+  `get_budget`.
+
 ## 0.9.1 (2026-11-30)
 
 - No answers are stored anymore: the caller's address is looked up as a

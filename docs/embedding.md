@@ -123,7 +123,25 @@ mail and active flag; `check_connection` names only the token owner and the
 instance's organization; budgets, services, time entries and reports leave
 out cost, profit, margin, revenue and price (they derive from salaries and
 rates). Time is in minutes; a budget's total and used amounts are in the
-currency's minor units. `track_time` needs `personId`: the gateway never
+currency's minor units (`budgetTotalMinor`, `budgetUsedMinor`).
+
+Two tools have a fixed answer form (`outputSchema` in `productiveGatewayTools`
+and `productiveToolCatalog`, JSON Schema with an object root): `time_report`
+and `list_budgets`. Each reads every page of its list (200 per page, at most
+10 pages), so its `totals` cover the whole answer and not only the page shown;
+`total` is the number of rows in all, and `complete` is false when the read
+stopped at its limit or a page after the first could not be read. Rows come
+most first: `time_report` by time worked (`{ id, name, count, workedMinutes,
+billableMinutes }`, with `period: { from, to }`), `list_budgets` by `shareUsed`
+(the larger of money used of the total and time worked of the time budgeted;
+over 1 is over budget, `overBudget`). `page` (and for budgets `pageSize`)
+pages through these sorted rows. A value Productive does not give is `null`.
+Every answer is checked against its form before it leaves: one that fits is
+returned as `structuredContent` (and as JSON in the text), one that does not
+as text only, without `structuredContent`, behind a note that the call
+succeeded. That result is not an error (the call went through): a host that
+passes it on to an MCP client which has the form must send it on as text, as
+an MCP server would mark it (`isError`) for the protocol only. `track_time` needs `personId`: the gateway never
 guesses the person. Without `serviceId` the service is taken from the task.
 
 The gateway never runs an action, never stages a change, and never writes a

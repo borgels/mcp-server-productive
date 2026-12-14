@@ -104,6 +104,12 @@ export interface GatewayToolDefinition {
   riskLevel: GatewayRiskLevel;
   enabledByDefault: boolean;
   inputSchema: GatewayJsonObject;
+  /**
+   * The fixed form of the tool's answer (MCP outputSchema), as JSON Schema with an object root, when the tool has one
+   * (`time_report`, `list_budgets`). A successful call then returns its data as `structuredContent` in this form; an
+   * answer that does not fit is returned as text only, without `structuredContent`. Absent for every other tool.
+   */
+  outputSchema?: GatewayJsonObject;
 }
 
 /**
@@ -149,6 +155,8 @@ export interface GatewayToolCatalogEntry {
   readonly riskLevel: GatewayRiskLevel;
   readonly enabledByDefault: boolean;
   readonly inputSchema: { readonly [key: string]: GatewayReadonlyJsonValue };
+  /** The fixed form of the tool's answer, when it has one (see GatewayToolDefinition.outputSchema). */
+  readonly outputSchema?: { readonly [key: string]: GatewayReadonlyJsonValue };
   /** Every Productive request the tool may make. Empty for a tool that does not call Productive. */
   readonly upstream: readonly GatewayUpstreamOperation[];
   /**
@@ -186,13 +194,13 @@ export interface ProductiveGatewayOptions {
 const MAX_TIMEOUT_MS = 600_000;
 
 /**
- * JSON Schema for a gateway tool, derived from the same zod schema the call
- * is validated with. `format` is dropped: validators such as Ajv reject
+ * JSON Schema for a gateway tool's input or answer, derived from the same zod schema the call (or its answer) is
+ * validated with. `format` is dropped: validators such as Ajv reject
  * unknown formats in strict mode, and zod checks the values when the call runs.
  */
-function toJsonSchema(schema: z.ZodType): GatewayJsonObject {
+function toJsonSchema(schema: z.ZodType, io: 'input' | 'output' = 'input'): GatewayJsonObject {
   const { $schema: _ignored, ...json } = z.toJSONSchema(schema, {
-    io: 'input',
+    io,
     override: ctx => {
       delete (ctx.jsonSchema as Record<string, unknown>).format;
     },
@@ -218,6 +226,7 @@ function definition(tool: GatewayToolSpec): GatewayToolDefinition {
     riskLevel: tool.riskLevel,
     enabledByDefault: tool.riskLevel === 'read',
     inputSchema: toJsonSchema(tool.input),
+    ...(tool.output ? { outputSchema: toJsonSchema(tool.output, 'output') } : {}),
   };
 }
 
@@ -456,7 +465,10 @@ function buildProductiveGateway(options: ProductiveGatewayOptions, credentials: 
     }
     await auditQuietly({ tool: name, action: 'finish', target, status: 'ok' });
     // Twice: the second pass, the last step, also covers what the first inserted (the depth placeholder).
-    return jsonResult(tool.summary, redactDeep(redactDeep(data, redactor), redactor));
+    const redacted = redactDeep(redactDeep(data, redactor), redactor);
+    // An answer that does not fit the tool's fixed form is never refused: it goes on as text only.
+    if (tool.output && !tool.output.safeParse(redacted).success) return textOnlyResult(tool.summary, redacted);
+    return jsonResult(tool.summary, redacted);
   }
 }
 
@@ -603,6 +615,15 @@ function jsonResult(text: string, structuredContent: unknown): GatewayToolResult
     content: [{ type: 'text', text: `${text}\n\n${JSON.stringify(data)}` }],
     structuredContent: data,
   };
+}
+
+/** In front of an answer that did not fit the tool's fixed form: the call went through, the data is below as text. */
+export const OUTPUT_NOT_IN_FORM_NOTE =
+  "The call succeeded, but the answer did not match the tool's declared output form, so it is given as text only below. Do not repeat the call.";
+
+/** A successful answer that did not fit its form: the summary, the note and the data as JSON, no structuredContent. */
+function textOnlyResult(text: string, data: unknown): GatewayToolResult {
+  return { content: [{ type: 'text', text: `${text} ${OUTPUT_NOT_IN_FORM_NOTE}\n\n${JSON.stringify(data ?? null)}` }] };
 }
 
 /** A change not made for the person: our fixed text and the refusal, nothing else. */
