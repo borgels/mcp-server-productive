@@ -66,6 +66,11 @@ export interface GatewayToolSpec {
   /** Registry resources the tool reads or writes; a write tool's must all be of the standard (`write`) tier. */
   resources: readonly string[];
   input: z.ZodObject;
+  /**
+   * The fixed form of a successful answer (MCP outputSchema), when the tool has one. The gateway checks every answer
+   * against it: one that fits is returned as `structuredContent`, one that does not as text only (src/gateway.ts).
+   */
+  output?: z.ZodObject;
   handler(input: Record<string, unknown>, context: GatewayToolContext): Promise<unknown>;
 }
 
@@ -248,12 +253,29 @@ function budget(record: FlatRecord) {
     startDate: text(record.date),
     endDate: text(record.end_date),
     currency: text(record.currency),
-    budgetTotal: num(record.budget_total),
-    budgetUsed: num(record.budget_used),
+    budgetTotalMinor: num(record.budget_total),
+    budgetUsedMinor: num(record.budget_used),
     budgetedMinutes: num(record.budgeted_time),
     workedMinutes: num(record.worked_time),
     billableMinutes: num(record.billable_time),
   };
+}
+
+/** A part of a whole, rounded to four decimals; null without a positive whole or a part. */
+function share(part: number | null, whole: number | null): number | null {
+  return part === null || whole === null || whole <= 0 ? null : Math.round((part / whole) * 10_000) / 10_000;
+}
+
+/**
+ * A budget in a list, with how much of it is used: the larger of the money used of the budget total and the time
+ * worked of the time budgeted, where Productive gives both parts. Over 1 is over budget.
+ */
+function budgetUse(record: FlatRecord) {
+  const base = budget(record);
+  const shares = [share(base.budgetUsedMinor, base.budgetTotalMinor), share(base.workedMinutes, base.budgetedMinutes)];
+  const known = shares.filter((value): value is number => value !== null);
+  const shareUsed = known.length ? Math.max(...known) : null;
+  return { ...base, shareUsed, overBudget: shareUsed === null ? null : shareUsed > 1 };
 }
 
 function service(record: FlatRecord) {
@@ -283,20 +305,19 @@ function timeEntry(record: FlatRecord) {
 
 const TIME_GROUPS = ['person', 'project', 'service'] as const;
 
-/** A report row: the group it is for, the row count and every time figure (`*_time`, in minutes). */
+/**
+ * A report row: the group it is for (its id and name; both null for time without one, such as time on no project),
+ * the number of time entries and the time worked and billable, in minutes.
+ */
 function reportRow(record: FlatRecord, groupBy: (typeof TIME_GROUPS)[number]) {
-  const row: Rec = { [groupBy]: ref(record, groupBy, groupBy === 'person' ? 'person' : 'name') };
-  if (num(record.count) !== null) row.count = record.count;
-  for (const [key, value] of Object.entries(record)) {
-    if (key.endsWith('_time') && num(value) !== null) {
-      row[`${camel(key.slice(0, -'_time'.length))}Minutes`] = value;
-    }
-  }
-  return row;
-}
-
-function camel(key: string): string {
-  return key.replace(/_([a-z0-9])/g, (_, letter: string) => letter.toUpperCase());
+  const group = ref(record, groupBy, groupBy === 'person' ? 'person' : 'name');
+  return {
+    id: group?.id ?? null,
+    name: group?.name ?? null,
+    count: num(record.count),
+    workedMinutes: num(record.worked_time),
+    billableMinutes: num(record.billable_time),
+  };
 }
 
 function written(outcome: WriteOutcome): FlatRecord {
@@ -347,6 +368,65 @@ async function list(context: GatewayToolContext, resource: string, args: ListArg
   );
   if (!isEnvelope(response) || !Array.isArray(response.data)) throw new Error(UNREADABLE);
   return flattenCollection(response);
+}
+
+/** The most pages a summing read asks for: 10 pages of 200, so 2,000 records. */
+export const MAX_READ_PAGES = 10;
+
+/** Every record a summing read got, the total Productive gives, and whether that is all of it. */
+interface WholeRead {
+  records: FlatRecord[];
+  /** The number of records in the whole answer: Productive's total, never fewer than were read. */
+  total: number;
+  /** False when the page limit was reached, or a page after the first could not be read. */
+  complete: boolean;
+}
+
+/**
+ * Read every page of a list (200 per page, at most MAX_READ_PAGES), so totals cover the whole answer and not only one
+ * page. The first page failing fails the call; a later page failing ends the read with `complete: false`. A record
+ * seen twice (the list moved between pages) is counted once.
+ */
+async function listAll(context: GatewayToolContext, resource: string, args: Omit<ListArgs, 'page' | 'pageSize'>): Promise<WholeRead> {
+  const seen = new Map<string, FlatRecord>();
+  let total: number | undefined;
+  let complete = false;
+  for (let number = 1; number <= MAX_READ_PAGES; number += 1) {
+    let collection: FlatCollection;
+    try {
+      collection = await list(context, resource, { ...args, page: number, pageSize: MAX_PAGE_SIZE });
+    } catch (error) {
+      if (number === 1) throw error;
+      break;
+    }
+    if (number === 1 && typeof collection.total === 'number') total = collection.total;
+    for (const record of collection.records) {
+      seen.set(typeof record.id === 'string' && record.id !== '' ? record.id : `#${seen.size}`, record);
+    }
+    if (collection.nextPage === undefined || collection.nextPage === null || collection.records.length === 0) {
+      complete = true;
+      break;
+    }
+  }
+  const records = [...seen.values()];
+  return { records, total: Math.max(total ?? 0, records.length), complete };
+}
+
+/** The sum of the values given; null when there are rows and none of them gives one. */
+function sum(values: Array<number | null>): number | null {
+  const known = values.filter((value): value is number => value !== null);
+  return values.length > 0 && known.length === 0 ? null : known.reduce((a, b) => a + b, 0);
+}
+
+/** One page of rows already sorted, with the page fields as a list tool gives them. */
+function pageOf<T>(rows: T[], pageNumber: number, size: number) {
+  const start = (pageNumber - 1) * size;
+  return { page: pageNumber, nextPage: start + size < rows.length ? pageNumber + 1 : null, rows: rows.slice(start, start + size) };
+}
+
+/** Largest first; a row without the value last. */
+function byLargest<T>(value: (row: T) => number | null) {
+  return (a: T, b: T) => (value(b) ?? -Infinity) - (value(a) ?? -Infinity);
 }
 
 async function one(context: GatewayToolContext, resource: string, recordId: string, include: string[]) {
@@ -472,6 +552,80 @@ const openOrClosed = (open: unknown): number | undefined => (open === true ? 1 :
 // ---------------------------------------------------------------------------
 // The tools
 // ---------------------------------------------------------------------------
+
+// ---------------------------------------------------------------------------
+// Answer forms (outputSchema)
+// ---------------------------------------------------------------------------
+
+const nullableString = z.string().nullable();
+const nullableNumber = z.number().nullable();
+const minutes = (what: string) => z.number().int().nullable().describe(`${what}, in minutes; null when Productive gave none.`);
+const wholeRead = {
+  total: z.number().int().min(0).describe('Rows in the whole answer, all pages.'),
+  page: z.number().int().min(1).describe('The page of rows shown.'),
+  nextPage: z.number().int().min(2).nullable().describe('The next page of rows, or null on the last page read.'),
+  complete: z
+    .boolean()
+    .describe('False when the read stopped at its limit of 2,000 rows or a page could not be read: totals then cover only what was read.'),
+};
+const reference = z.strictObject({ id: z.string(), name: nullableString }).nullable();
+
+const timeReportOutput = z.strictObject({
+  ...wholeRead,
+  period: z.strictObject({ from: z.string().describe('First day (YYYY-MM-DD).'), to: z.string().describe('Last day (YYYY-MM-DD).') }),
+  groupBy: z.enum(TIME_GROUPS),
+  totals: z.strictObject({
+    count: nullableNumber.describe('Time entries in the whole report.'),
+    workedMinutes: minutes('Time worked in the whole report'),
+    billableMinutes: minutes('Billable time in the whole report'),
+  }),
+  rows: z
+    .array(
+      z.strictObject({
+        id: nullableString.describe('Productive id of the person, project or service; null for time without one.'),
+        name: nullableString,
+        count: nullableNumber.describe('Time entries.'),
+        workedMinutes: minutes('Time worked'),
+        billableMinutes: minutes('Billable time'),
+      }),
+    )
+    .describe('Most time worked first.'),
+});
+
+const budgetRow = z.strictObject({
+  id: z.string(),
+  name: nullableString,
+  number: nullableString,
+  company: reference,
+  project: reference,
+  responsible: reference,
+  open: z.boolean(),
+  startDate: nullableString.describe('YYYY-MM-DD.'),
+  endDate: nullableString.describe('YYYY-MM-DD.'),
+  currency: nullableString.describe('ISO 4217 code.'),
+  budgetTotalMinor: nullableNumber.describe('Budget total in minor units of the currency (cents).'),
+  budgetUsedMinor: nullableNumber.describe('Budget used in minor units of the currency (cents).'),
+  budgetedMinutes: minutes('Time budgeted'),
+  workedMinutes: minutes('Time worked'),
+  billableMinutes: minutes('Billable time'),
+  shareUsed: nullableNumber.describe(
+    'How much of the budget is used: the larger of money used of the total and time worked of the time budgeted. Over 1 is over budget; null when neither is known.',
+  ),
+  overBudget: z.boolean().nullable(),
+});
+
+const budgetsOutput = z.strictObject({
+  ...wholeRead,
+  totals: z.strictObject({
+    overBudget: z.number().int().min(0).describe('Budgets over budget, of all read.'),
+    budgetedMinutes: minutes('Time budgeted on all budgets read'),
+    workedMinutes: minutes('Time worked on all budgets read'),
+    currency: nullableString.describe('The currency of every budget read; null when they differ or none gives one.'),
+    budgetTotalMinor: nullableNumber.describe('Sum of the budget totals in minor units; null unless one currency.'),
+    budgetUsedMinor: nullableNumber.describe('Sum of the budgets used in minor units; null unless one currency.'),
+  }),
+  budgets: z.array(budgetRow).describe('Most used first; budgets without a known share last.'),
+});
 
 export const GATEWAY_TOOLS: readonly GatewayToolSpec[] = [
   {
@@ -675,7 +829,7 @@ export const GATEWAY_TOOLS: readonly GatewayToolSpec[] = [
     name: 'list_budgets',
     title: 'List Productive budgets',
     description:
-      'List budgets by project, company and open or closed: time budgeted and worked (minutes), budget total and used (minor units).',
+      'List budgets by project, company and open or closed, most used first: time budgeted and worked (minutes), budget total and used (minor units), the share used and whether over budget, with totals over every budget found.',
     riskLevel: 'read',
     summary: 'Productive budgets.',
     upstream: [get('/deals')],
@@ -687,8 +841,9 @@ export const GATEWAY_TOOLS: readonly GatewayToolSpec[] = [
       page,
       pageSize,
     }),
+    output: budgetsOutput,
     async handler(input, context) {
-      const result = await list(context, 'deals', {
+      const read = await listAll(context, 'deals', {
         filters: {
           // type 2: budgets, not sales deals.
           type: 2,
@@ -697,10 +852,26 @@ export const GATEWAY_TOOLS: readonly GatewayToolSpec[] = [
           budget_status: openOrClosed(input.open),
         },
         include: BUDGET_INCLUDE,
-        page: input.page,
-        pageSize: input.pageSize,
       });
-      return { ...page_(result), budgets: result.records.map(budget) };
+      const all = read.records.map(budgetUse).sort(byLargest(row => row.shareUsed));
+      const currencies = new Set(all.map(row => row.currency));
+      const currency = currencies.size === 1 ? [...currencies][0] ?? null : null;
+      const shown = pageOf(all, (input.page as number | undefined) ?? 1, (input.pageSize as number | undefined) ?? 50);
+      return {
+        total: read.total,
+        page: shown.page,
+        nextPage: shown.nextPage,
+        complete: read.complete,
+        totals: {
+          overBudget: all.filter(row => row.overBudget === true).length,
+          budgetedMinutes: sum(all.map(row => row.budgetedMinutes)),
+          workedMinutes: sum(all.map(row => row.workedMinutes)),
+          currency,
+          budgetTotalMinor: currency === null ? null : sum(all.map(row => row.budgetTotalMinor)),
+          budgetUsedMinor: currency === null ? null : sum(all.map(row => row.budgetUsedMinor)),
+        },
+        budgets: shown.rows,
+      };
     },
   },
   {
@@ -824,7 +995,7 @@ export const GATEWAY_TOOLS: readonly GatewayToolSpec[] = [
     name: 'time_report',
     title: 'Productive time report',
     description:
-      'Time logged in a period of at most one year, summed per person, project or service. Time in minutes.',
+      'Time logged in a period of at most one year, summed per person, project or service, most time first, with totals over the whole report. Time in minutes.',
     riskLevel: 'read',
     summary: 'Productive time report.',
     upstream: [get('/reports/time_reports')],
@@ -837,10 +1008,11 @@ export const GATEWAY_TOOLS: readonly GatewayToolSpec[] = [
       personId: id('person').optional(),
       page,
     }),
+    output: timeReportOutput,
     async handler(input, context) {
       checkPeriod(input as { after: string; before: string });
       const groupBy = input.groupBy as (typeof TIME_GROUPS)[number];
-      const result = await list(context, 'reports/time_reports', {
+      const read = await listAll(context, 'reports/time_reports', {
         filters: {
           after: input.after as string,
           before: input.before as string,
@@ -849,10 +1021,23 @@ export const GATEWAY_TOOLS: readonly GatewayToolSpec[] = [
         },
         group: groupBy,
         include: [groupBy],
-        page: input.page,
-        pageSize: MAX_PAGE_SIZE,
       });
-      return { ...page_(result), groupBy, rows: result.records.map(record => reportRow(record, groupBy)) };
+      const rows = read.records.map(record => reportRow(record, groupBy)).sort(byLargest(row => row.workedMinutes));
+      const shown = pageOf(rows, (input.page as number | undefined) ?? 1, MAX_PAGE_SIZE);
+      return {
+        total: read.total,
+        page: shown.page,
+        nextPage: shown.nextPage,
+        complete: read.complete,
+        period: { from: input.after as string, to: input.before as string },
+        groupBy,
+        totals: {
+          count: sum(rows.map(row => row.count)),
+          workedMinutes: sum(rows.map(row => row.workedMinutes)),
+          billableMinutes: sum(rows.map(row => row.billableMinutes)),
+        },
+        rows: shown.rows,
+      };
     },
   },
   {

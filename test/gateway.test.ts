@@ -461,7 +461,9 @@ describe('results', () => {
     const report = await instance.callTool('time_report', SAMPLE_INPUT.time_report!);
     expect(report.structuredContent).toMatchObject({
       groupBy: 'person',
-      rows: [{ person: { id: '11', name: 'Bo Berg' }, count: 3, workedMinutes: 300, billableMinutes: 240 }],
+      complete: true,
+      totals: { count: 3, workedMinutes: 300, billableMinutes: 240 },
+      rows: [{ id: '11', name: 'Bo Berg', count: 3, workedMinutes: 300, billableMinutes: 240 }],
     });
     const notBudget = await instance.callTool('get_budget', { budgetId: '802' });
     expect(notBudget.content[0]?.text).toBe('No budget with this id.');
