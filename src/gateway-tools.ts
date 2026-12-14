@@ -275,7 +275,11 @@ function budgetUse(record: FlatRecord) {
   const shares = [share(base.budgetUsedMinor, base.budgetTotalMinor), share(base.workedMinutes, base.budgetedMinutes)];
   const known = shares.filter((value): value is number => value !== null);
   const shareUsed = known.length ? Math.max(...known) : null;
-  return { ...base, shareUsed, overBudget: shareUsed === null ? null : shareUsed > 1 };
+  // Over budget from the amounts themselves, not the rounded share.
+  const over = (part: number | null, whole: number | null) => part !== null && whole !== null && whole > 0 && part > whole;
+  const overBudget =
+    shareUsed === null ? null : over(base.budgetUsedMinor, base.budgetTotalMinor) || over(base.workedMinutes, base.budgetedMinutes);
+  return { ...base, shareUsed, overBudget };
 }
 
 function service(record: FlatRecord) {
@@ -409,6 +413,8 @@ async function listAll(context: GatewayToolContext, resource: string, args: Omit
     }
   }
   const records = [...seen.values()];
+  // Fewer records than Productive's total (the list moved between pages, or a page came back short): not all of it.
+  if (total !== undefined && records.length < total) complete = false;
   return { records, total: Math.max(total ?? 0, records.length), complete };
 }
 

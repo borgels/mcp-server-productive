@@ -179,6 +179,21 @@ describe('answer forms (outputSchema)', () => {
     expect(JSON.stringify(result)).not.toMatch(/cost|profit|revenue/i);
   });
 
+  it('a read with fewer records than the total is not complete, and over budget is not rounded away', async () => {
+    const { instance } = gateway(request => {
+      if (request.path !== '/deals') return defaultAnswer(request);
+      return request.query.get('page[number]') === '1'
+        ? page([budgetRecord('801', 'A', { budget_total: 1_000_000, budget_used: 1_000_001 }), budgetRecord('802', 'B', {})], 1, 2, 4)
+        : page([budgetRecord('802', 'B', {}), budgetRecord('803', 'C', {})], 2, 2, 4);
+    });
+    const result = await instance.callTool('list_budgets', {});
+    expect(result.structuredContent).toMatchObject({ total: 4, complete: false, totals: { overBudget: 1 } });
+    const rows = (result.structuredContent as { budgets: Array<{ id: string; shareUsed: unknown; overBudget: unknown }> }).budgets;
+    expect(rows.map(row => row.id)).toEqual(['801', '802', '803']);
+    expect(rows[0]).toMatchObject({ shareUsed: 1, overBudget: true });
+    expect(fits('list_budgets', result.structuredContent)).toBe(true);
+  });
+
   it('list_budgets gives no money totals across currencies', async () => {
     const { instance } = gateway(request =>
       request.path === '/deals'

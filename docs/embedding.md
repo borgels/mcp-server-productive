@@ -139,7 +139,9 @@ pages through these sorted rows. A value Productive does not give is `null`.
 Every answer is checked against its form before it leaves: one that fits is
 returned as `structuredContent` (and as JSON in the text), one that does not
 as text only, without `structuredContent`, behind a note that the call
-succeeded. `track_time` needs `personId`: the gateway never
+succeeded. That result is not an error (the call went through): a host that
+passes it on to an MCP client which has the form must send it on as text, as
+an MCP server would mark it (`isError`) for the protocol only. `track_time` needs `personId`: the gateway never
 guesses the person. Without `serviceId` the service is taken from the task.
 
 The gateway never runs an action, never stages a change, and never writes a
